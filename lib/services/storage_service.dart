@@ -259,6 +259,36 @@ class StorageService {
     return (totalCash - totalBudget).clamp(0.0, double.infinity);
   }
 
+  /// Total Monthly Budget aktif yang terikat pada [walletId].
+  /// Budget legacy tanpa walletId dianggap terikat pada wallet pertama (default).
+  double getAllocatedBudgetForWallet(String walletId, [int? month, int? year]) {
+    final now = DateTime.now();
+    final m = month ?? now.month;
+    final y = year ?? now.year;
+    final wallets = getWallets();
+    final defaultWalletId = wallets.isNotEmpty ? wallets.first.id : 'w_cash';
+    final isDefaultWallet = walletId == defaultWalletId;
+    final expenseCatIds = getCategories()
+        .where((c) => c.type == 'expense' && !_isSavingsCategory(c))
+        .map((c) => c.id)
+        .toSet();
+    final existingBudgets = getBudgets(m, y)
+        .where((b) => expenseCatIds.contains(b.categoryId))
+        .toList();
+    return existingBudgets
+        .where((b) => b.walletId == walletId || (b.walletId == null && isDefaultWallet))
+        .fold(0.0, (sum, b) => sum + b.monthlyLimit);
+  }
+
+  /// Saldo bebas (non-budget) yang tersedia pada [walletId].
+  double getAvailableWalletBalance(String walletId, [int? month, int? year]) {
+    final wallets = getWallets();
+    final wallet = wallets.where((w) => w.id == walletId).firstOrNull;
+    if (wallet == null) return 0.0;
+    final allocated = getAllocatedBudgetForWallet(walletId, month, year);
+    return (wallet.balance - allocated).clamp(0.0, double.infinity);
+  }
+
   Future<void> saveBudgets(List<Budget> list) async {
     final raw = jsonEncode(list.map((e) => e.toJson()).toList());
     await _prefs.setString(_keyBudgets, raw);
@@ -683,12 +713,16 @@ class StorageService {
   }
 
   // Setor Tabungan (Masuk / Deposit)
+  // Jika [budgetCategoryId] diisi, dana diambil dari pos Monthly Budget kategori tersebut
+  // sehingga monthlyLimit ikut berkurang bersamaan dengan saldo dompet sumber.
+  // Transaksi Pocket hanya dicatat di riwayat Pocket (SavingsRecord) demi privasi user.
   Future<void> depositToSavings({
     required String pocketId,
     required String walletId,
     required double amount,
     required String note,
     DateTime? date,
+    String? budgetCategoryId,
   }) async {
     if (amount <= 0) return;
 
@@ -707,21 +741,31 @@ class StorageService {
     // 2. Potong saldo dompet sumber
     wallet.balance -= amount;
 
-    // Format catatan transaksi dan riwayat tabungan
-    final String spendingNote;
-    if (trimmedNote.isEmpty) {
-      spendingNote = 'Deposit to "${pocket.name}" Pocket';
-    } else if (trimmedNote.toLowerCase().startsWith('deposit to')) {
-      spendingNote = trimmedNote;
-    } else {
-      spendingNote = 'Deposit to "${pocket.name}" Pocket ($trimmedNote)';
+    // 3. Jika berasal dari kategori Monthly Budget, kurangi limit budget kategori tersebut
+    String? budgetCategoryName;
+    if (budgetCategoryId != null && budgetCategoryId.isNotEmpty) {
+      final allBudgets = getBudgets(txDate.month, txDate.year);
+      final bIdx = allBudgets.indexWhere((b) => b.categoryId == budgetCategoryId);
+      if (bIdx != -1) {
+        final targetBudget = allBudgets[bIdx];
+        final newLimit = (targetBudget.monthlyLimit - amount).clamp(0.0, double.infinity);
+        await setBudget(budgetCategoryId, newLimit, txDate.month, txDate.year, targetBudget.walletId);
+      }
+      budgetCategoryName = getCategories()
+          .where((c) => c.id == budgetCategoryId)
+          .firstOrNull
+          ?.name;
     }
 
     final String savingsRecordNote = trimmedNote.isEmpty
-        ? 'Deposit to "${pocket.name}" Pocket'
-        : trimmedNote;
+        ? (budgetCategoryName != null
+            ? 'Deposit to "${pocket.name}" Pocket (Budget: $budgetCategoryName)'
+            : 'Deposit to "${pocket.name}" Pocket')
+        : (budgetCategoryName != null && !trimmedNote.toLowerCase().contains(budgetCategoryName.toLowerCase())
+            ? '$trimmedNote (Budget: $budgetCategoryName)'
+            : trimmedNote);
 
-    // 3. Catat riwayat mutasi tabungan
+    // 4. Catat riwayat mutasi tabungan HANYA di Pocket History (privasi Pocket)
     final records = getSavingsRecords();
     records.add(SavingsRecord(
       id: _uuid.v4(),
@@ -735,42 +779,9 @@ class StorageService {
       date: txDate,
     ));
 
-    // 4. Cari atau buat kategori alokasi tabungan
-    final categories = getCategories();
-    CategoryItem? savingsCat = categories.where((c) => c.id == 'cat_savings').firstOrNull;
-    savingsCat ??= categories.where((c) =>
-      c.name.toLowerCase().contains('tabung') ||
-      c.name.toLowerCase().contains('saving') ||
-      c.name.toLowerCase().contains('pocket')
-    ).firstOrNull;
-    if (savingsCat == null) {
-      savingsCat = CategoryItem(
-        id: 'cat_savings',
-        name: 'Alokasi Tabungan',
-        type: 'expense',
-        icon: 'savings',
-        colorValue: 0xFF10B981,
-      );
-      categories.add(savingsCat);
-      await saveCategories(categories);
-    }
-
-    // 5. Catat ke riwayat transaksi belanja / spending page
-    final transactions = getTransactions();
-    transactions.add(TransactionItem(
-      id: _uuid.v4(),
-      walletId: wallet.id,
-      categoryId: savingsCat.id,
-      type: 'expense',
-      amount: amount,
-      note: spendingNote,
-      date: txDate,
-    ));
-
     await saveSavingsPockets(pockets);
     await saveWallets(wallets);
     await saveSavingsRecords(records);
-    await saveTransactions(transactions);
   }
 
   // Tarik Tabungan (Keluar / Withdraw)

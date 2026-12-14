@@ -72,9 +72,11 @@ class _AddTransactionModalState extends State<AddTransactionModal> {
     _selectedDestWalletId = _wallets.length > 1 ? _wallets[1].id : null;
 
     final initialCats = _categories.where((c) => c.type == _type).toList();
-    _selectedCategoryId = initialCats.isNotEmpty
-        ? initialCats.first.id
-        : (_categories.isNotEmpty ? _categories.first.id : 'cat_food');
+    _selectedCategoryId = _type == 'transfer'
+        ? 'no_category'
+        : (initialCats.isNotEmpty
+            ? initialCats.first.id
+            : (_categories.isNotEmpty ? _categories.first.id : 'cat_food'));
 
     if (widget.initialAmount != null && widget.initialAmount! > 0) {
       _amountController.text = ThousandsSeparatorInputFormatter.format(widget.initialAmount!);
@@ -82,13 +84,16 @@ class _AddTransactionModalState extends State<AddTransactionModal> {
     if (widget.initialNote != null && widget.initialNote!.isNotEmpty) {
       _noteController.text = widget.initialNote!;
     }
-    if (widget.initialCategoryId != null && _categories.any((c) => c.id == widget.initialCategoryId)) {
+    if (_type != 'transfer' && widget.initialCategoryId != null && _categories.any((c) => c.id == widget.initialCategoryId)) {
       _selectedCategoryId = widget.initialCategoryId!;
     }
     if (widget.initialWalletId != null && _wallets.any((w) => w.id == widget.initialWalletId)) {
       _selectedWalletId = widget.initialWalletId!;
-    } else {
+    } else if (_type != 'transfer') {
       _autoSwitchWalletForCategory(_selectedCategoryId);
+    }
+    if (_selectedDestWalletId == _selectedWalletId) {
+      _selectedDestWalletId = _wallets.where((w) => w.id != _selectedWalletId).firstOrNull?.id;
     }
 
     if (widget.openWithVoice) {
@@ -436,8 +441,25 @@ class _AddTransactionModalState extends State<AddTransactionModal> {
       ),
     );
 
-    // Strict wallet balance validation: wallet balance must not go below 0
-    if (_type == 'expense' || _type == 'transfer') {
+    // Strict wallet balance validation:
+    // - Transfer only allows non-budget available balance (excludes Monthly Budget funds).
+    // - Expense validates against full wallet balance (budgeted categories can spend their allocated funds).
+    if (_type == 'transfer') {
+      final availableBal = widget.storageService.getAvailableWalletBalance(
+        selectedWallet.id,
+        _selectedDate.month,
+        _selectedDate.year,
+      );
+      if (amount > availableBal) {
+        final fmtBal = availableBal <= 0
+            ? '0'
+            : ThousandsSeparatorInputFormatter.format(availableBal);
+        _showValidationAlert(
+          '${t('errInsufficientTransferBalance')} (${selectedWallet.name}: Rp $fmtBal). ${t('errTransferExcludesBudget')}',
+        );
+        return;
+      }
+    } else if (_type == 'expense') {
       if (amount > selectedWallet.balance) {
         final fmtBal = selectedWallet.balance <= 0
             ? '0'
@@ -489,7 +511,9 @@ class _AddTransactionModalState extends State<AddTransactionModal> {
       id: const Uuid().v4(),
       walletId: _selectedWalletId,
       destinationWalletId: _type == 'transfer' ? _selectedDestWalletId : null,
-      categoryId: isNoCategory ? (_type == 'transfer' ? 'cat_transfer' : 'no_category') : _selectedCategoryId,
+      categoryId: _type == 'transfer'
+          ? 'cat_transfer'
+          : (isNoCategory ? 'no_category' : _selectedCategoryId),
       type: _type,
       amount: amount,
       note: _noteController.text.trim().isEmpty
@@ -779,8 +803,11 @@ class _AddTransactionModalState extends State<AddTransactionModal> {
                             isExpanded: true,
                             dropdownColor: AppTheme.surfaceDark,
                             items: _wallets.map((w) {
-                              final isZero = w.balance <= 0;
-                              final fmtBal = isZero ? '0' : ThousandsSeparatorInputFormatter.format(w.balance);
+                              final displayBal = isTransfer
+                                  ? widget.storageService.getAvailableWalletBalance(w.id, _selectedDate.month, _selectedDate.year)
+                                  : w.balance;
+                              final isZero = displayBal <= 0;
+                              final fmtBal = isZero ? '0' : ThousandsSeparatorInputFormatter.format(displayBal);
                               return DropdownMenuItem(
                                 value: w.id,
                                 child: Row(
@@ -811,7 +838,14 @@ class _AddTransactionModalState extends State<AddTransactionModal> {
                               );
                             }).toList(),
                             onChanged: (val) {
-                              if (val != null) setState(() => _selectedWalletId = val);
+                              if (val != null) {
+                                setState(() {
+                                  _selectedWalletId = val;
+                                  if (_type == 'transfer' && _selectedDestWalletId == val) {
+                                    _selectedDestWalletId = _wallets.where((w) => w.id != val).firstOrNull?.id;
+                                  }
+                                });
+                              }
                             },
                           ),
                         ),
@@ -845,8 +879,9 @@ class _AddTransactionModalState extends State<AddTransactionModal> {
                               items: _wallets
                                   .where((w) => w.id != _selectedWalletId)
                                   .map((w) {
-                                final isZero = w.balance <= 0;
-                                final fmtBal = isZero ? '0' : ThousandsSeparatorInputFormatter.format(w.balance);
+                                final displayBal = widget.storageService.getAvailableWalletBalance(w.id, _selectedDate.month, _selectedDate.year);
+                                final isZero = displayBal <= 0;
+                                final fmtBal = isZero ? '0' : ThousandsSeparatorInputFormatter.format(displayBal);
                                 return DropdownMenuItem(
                                   value: w.id,
                                   child: Row(
@@ -989,88 +1024,90 @@ class _AddTransactionModalState extends State<AddTransactionModal> {
             ),
             const SizedBox(height: 18),
 
-            // Category Selection (Optional: with "Tanpa Kategori")
-            Text(
-              t('addTxCategory'),
-              style: const TextStyle(color: AppTheme.textSecondary, fontSize: 12, fontWeight: FontWeight.w600),
-            ),
-            const SizedBox(height: 8),
-            SizedBox(
-              height: 40,
-              child: ListView.separated(
-                scrollDirection: Axis.horizontal,
-                itemCount: filteredCategories.length + 1,
-                separatorBuilder: (context, index) => const SizedBox(width: 8),
-                itemBuilder: (context, index) {
-                  if (index == 0) {
-                    final isSelected = _selectedCategoryId == 'no_category' || _selectedCategoryId.isEmpty;
+            // Category Selection (Optional: with "Tanpa Kategori", hidden for Transfer)
+            if (!isTransfer) ...[
+              Text(
+                t('addTxCategory'),
+                style: const TextStyle(color: AppTheme.textSecondary, fontSize: 12, fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 8),
+              SizedBox(
+                height: 40,
+                child: ListView.separated(
+                  scrollDirection: Axis.horizontal,
+                  itemCount: filteredCategories.length + 1,
+                  separatorBuilder: (context, index) => const SizedBox(width: 8),
+                  itemBuilder: (context, index) {
+                    if (index == 0) {
+                      final isSelected = _selectedCategoryId == 'no_category' || _selectedCategoryId.isEmpty;
+                      return GestureDetector(
+                        onTap: () => setState(() => _selectedCategoryId = 'no_category'),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                          decoration: BoxDecoration(
+                            color: isSelected ? AppTheme.cyanAccent.withValues(alpha: 0.2) : AppTheme.surfaceLighter,
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(
+                              color: isSelected ? AppTheme.cyanAccent : AppTheme.borderDark,
+                              width: isSelected ? 1.5 : 1,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.label_off_outlined, size: 14, color: isSelected ? AppTheme.cyanAccent : AppTheme.textSecondary),
+                              const SizedBox(width: 6),
+                              Text(
+                                t('noCategory'),
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
+                                  color: isSelected ? AppTheme.cyanAccent : AppTheme.textSecondary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    }
+
+                    final cat = filteredCategories[index - 1];
+                    final isSelected = cat.id == _selectedCategoryId;
                     return GestureDetector(
-                      onTap: () => setState(() => _selectedCategoryId = 'no_category'),
+                      onTap: () {
+                        final nextCatId = isSelected ? 'no_category' : cat.id;
+                        setState(() {
+                          _selectedCategoryId = nextCatId;
+                          _autoSwitchWalletForCategory(nextCatId);
+                        });
+                      },
                       child: Container(
                         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
                         decoration: BoxDecoration(
-                          color: isSelected ? AppTheme.cyanAccent.withValues(alpha: 0.2) : AppTheme.surfaceLighter,
+                          color: isSelected ? Color(cat.colorValue).withValues(alpha: 0.2) : AppTheme.surfaceLighter,
                           borderRadius: BorderRadius.circular(12),
                           border: Border.all(
-                            color: isSelected ? AppTheme.cyanAccent : AppTheme.borderDark,
+                            color: isSelected ? Color(cat.colorValue) : AppTheme.borderDark,
                             width: isSelected ? 1.5 : 1,
                           ),
                         ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(Icons.label_off_outlined, size: 14, color: isSelected ? AppTheme.cyanAccent : AppTheme.textSecondary),
-                            const SizedBox(width: 6),
-                            Text(
-                              t('noCategory'),
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
-                                color: isSelected ? AppTheme.cyanAccent : AppTheme.textSecondary,
-                              ),
+                        child: Center(
+                          child: Text(
+                            cat.name,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
+                              color: isSelected ? Color(cat.colorValue) : AppTheme.textSecondary,
                             ),
-                          ],
-                        ),
-                      ),
-                    );
-                  }
-
-                  final cat = filteredCategories[index - 1];
-                  final isSelected = cat.id == _selectedCategoryId;
-                  return GestureDetector(
-                    onTap: () {
-                      final nextCatId = isSelected ? 'no_category' : cat.id;
-                      setState(() {
-                        _selectedCategoryId = nextCatId;
-                        _autoSwitchWalletForCategory(nextCatId);
-                      });
-                    },
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                      decoration: BoxDecoration(
-                        color: isSelected ? Color(cat.colorValue).withValues(alpha: 0.2) : AppTheme.surfaceLighter,
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(
-                          color: isSelected ? Color(cat.colorValue) : AppTheme.borderDark,
-                          width: isSelected ? 1.5 : 1,
-                        ),
-                      ),
-                      child: Center(
-                        child: Text(
-                          cat.name,
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
-                            color: isSelected ? Color(cat.colorValue) : AppTheme.textSecondary,
                           ),
                         ),
                       ),
-                    ),
-                  );
-                },
+                    );
+                  },
+                ),
               ),
-            ),
-            const SizedBox(height: 18),
+              const SizedBox(height: 18),
+            ],
 
             // Note Input
             Text(
@@ -1136,6 +1173,9 @@ class _AddTransactionModalState extends State<AddTransactionModal> {
             _type = type;
             if (type == 'transfer') {
               _selectedCategoryId = 'no_category';
+              if (_selectedDestWalletId == null || _selectedDestWalletId == _selectedWalletId) {
+                _selectedDestWalletId = _wallets.where((w) => w.id != _selectedWalletId).firstOrNull?.id;
+              }
             } else {
               final newCats = _categories.where((c) => c.type == type).toList();
               if (newCats.isNotEmpty) {

@@ -132,8 +132,26 @@ class _SavingsScreenState extends State<SavingsScreen> {
       return;
     }
 
+    final now = DateTime.now();
+    final categories = widget.storageService.getCategories();
+    final expenseCatMap = {
+      for (final c in categories)
+        if (c.type == 'expense' &&
+            c.id != 'cat_savings' &&
+            !c.name.toLowerCase().contains('tabung') &&
+            !c.name.toLowerCase().contains('pocket') &&
+            !c.name.toLowerCase().contains('saving'))
+          c.id: c
+    };
+    final activeBudgets = widget.storageService
+        .getBudgets(now.month, now.year)
+        .where((b) => expenseCatMap.containsKey(b.categoryId) && b.monthlyLimit > 0)
+        .toList();
+
+    String depositSource = 'wallet'; // 'wallet' (Main Balance non-budget) or 'budget' (Monthly Budget)
     String selectedPocketId = preselectedPocket?.id ?? pockets.first.id;
     String selectedWalletId = wallets.first.id;
+    String? selectedBudgetCategoryId = activeBudgets.isNotEmpty ? activeBudgets.first.categoryId : null;
     final amountCtrl = TextEditingController();
     final noteCtrl = TextEditingController(text: widget.localeService?.isIndonesian == true ? 'Nabung bulanan' : 'Monthly savings');
 
@@ -144,14 +162,42 @@ class _SavingsScreenState extends State<SavingsScreen> {
       builder: (ctx) {
         return StatefulBuilder(
           builder: (modalCtx, setModalState) {
+            final isBudgetSource = depositSource == 'budget';
             final activeWallet = wallets.firstWhere(
               (w) => w.id == selectedWalletId,
               orElse: () => wallets.first,
+            );
+            final activeWalletAvailable = widget.storageService.getAvailableWalletBalance(
+              activeWallet.id,
+              now.month,
+              now.year,
             );
             final targetPocket = pockets.firstWhere(
               (p) => p.id == selectedPocketId,
               orElse: () => pockets.first,
             );
+
+            final selectedBudget = (isBudgetSource && activeBudgets.isNotEmpty)
+                ? activeBudgets.firstWhere(
+                    (b) => b.categoryId == selectedBudgetCategoryId,
+                    orElse: () => activeBudgets.first,
+                  )
+                : null;
+            final budgetWalletId = (selectedBudget != null &&
+                    selectedBudget.walletId != null &&
+                    wallets.any((w) => w.id == selectedBudget.walletId))
+                ? selectedBudget.walletId!
+                : wallets.first.id;
+            final budgetWallet = wallets.firstWhere(
+              (w) => w.id == budgetWalletId,
+              orElse: () => wallets.first,
+            );
+            final double budgetAvailableLimit = selectedBudget != null
+                ? (selectedBudget.monthlyLimit < budgetWallet.balance
+                        ? selectedBudget.monthlyLimit
+                        : budgetWallet.balance)
+                    .clamp(0.0, double.infinity)
+                : 0.0;
 
             return Container(
               decoration: const BoxDecoration(
@@ -294,42 +340,269 @@ class _SavingsScreenState extends State<SavingsScreen> {
                       ),
                     const SizedBox(height: 14),
 
-                    // Pilih Sumber Dompet
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Text(t('sourceWalletLabel'), style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: AppTheme.textSecondary)),
-                        Text(
-                          '${t('available')}: ${_currencyFormat.format(activeWallet.balance)}',
-                          style: const TextStyle(fontSize: 11, color: AppTheme.cyanAccent, fontWeight: FontWeight.w600),
-                        ),
-                      ],
+                    // Pilih Jenis Sumber Dana: Main Balance (Non-Budget) atau Monthly Budget
+                    Text(
+                      t('depositSourceLabel'),
+                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: AppTheme.textSecondary),
                     ),
                     const SizedBox(height: 6),
                     Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                      padding: const EdgeInsets.all(4),
                       decoration: BoxDecoration(
                         color: AppTheme.surfaceLighter,
-                        borderRadius: BorderRadius.circular(14),
+                        borderRadius: BorderRadius.circular(12),
                         border: Border.all(color: AppTheme.borderDark),
                       ),
-                      child: DropdownButtonHideUnderline(
-                        child: DropdownButton<String>(
-                          value: selectedWalletId,
-                          isExpanded: true,
-                          dropdownColor: AppTheme.surfaceDark,
-                          items: wallets.map((w) {
-                            return DropdownMenuItem(
-                              value: w.id,
-                              child: Text(w.name, style: const TextStyle(fontSize: 13, color: AppTheme.textPrimary)),
-                            );
-                          }).toList(),
-                          onChanged: (val) {
-                            if (val != null) setModalState(() => selectedWalletId = val);
-                          },
-                        ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: GestureDetector(
+                              onTap: () => setModalState(() => depositSource = 'wallet'),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 8),
+                                decoration: BoxDecoration(
+                                  color: !isBudgetSource ? AppTheme.emeraldGreen.withValues(alpha: 0.18) : Colors.transparent,
+                                  borderRadius: BorderRadius.circular(9),
+                                  border: Border.all(
+                                    color: !isBudgetSource ? AppTheme.emeraldGreen.withValues(alpha: 0.5) : Colors.transparent,
+                                  ),
+                                ),
+                                child: Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    Icon(
+                                      Icons.account_balance_wallet_outlined,
+                                      size: 13,
+                                      color: !isBudgetSource ? AppTheme.emeraldGreen : AppTheme.textMuted,
+                                    ),
+                                    const SizedBox(width: 5),
+                                    Flexible(
+                                      child: Text(
+                                        t('depositFromMainBalance'),
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          fontWeight: !isBudgetSource ? FontWeight.w700 : FontWeight.w500,
+                                          color: !isBudgetSource ? AppTheme.emeraldGreen : AppTheme.textMuted,
+                                        ),
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          Expanded(
+                            child: GestureDetector(
+                              onTap: () => setModalState(() => depositSource = 'budget'),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 8),
+                                decoration: BoxDecoration(
+                                  color: isBudgetSource ? AppTheme.cyanAccent.withValues(alpha: 0.18) : Colors.transparent,
+                                  borderRadius: BorderRadius.circular(9),
+                                  border: Border.all(
+                                    color: isBudgetSource ? AppTheme.cyanAccent.withValues(alpha: 0.5) : Colors.transparent,
+                                  ),
+                                ),
+                                child: Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    Icon(
+                                      Icons.pie_chart_outline_rounded,
+                                      size: 13,
+                                      color: isBudgetSource ? AppTheme.cyanAccent : AppTheme.textMuted,
+                                    ),
+                                    const SizedBox(width: 5),
+                                    Flexible(
+                                      child: Text(
+                                        t('depositFromMonthlyBudget'),
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          fontWeight: isBudgetSource ? FontWeight.w700 : FontWeight.w500,
+                                          color: isBudgetSource ? AppTheme.cyanAccent : AppTheme.textMuted,
+                                        ),
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
+                    const SizedBox(height: 14),
+
+                    if (!isBudgetSource) ...[
+                      // Pilih Sumber Dompet (Hanya saldo bebas non-budget)
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(t('sourceWalletLabel'), style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: AppTheme.textSecondary)),
+                          Text(
+                            '${t('available')}: ${_currencyFormat.format(activeWalletAvailable)}',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: activeWalletAvailable > 0 ? AppTheme.cyanAccent : AppTheme.coralRose,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 14),
+                        decoration: BoxDecoration(
+                          color: AppTheme.surfaceLighter,
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: AppTheme.borderDark),
+                        ),
+                        child: DropdownButtonHideUnderline(
+                          child: DropdownButton<String>(
+                            value: selectedWalletId,
+                            isExpanded: true,
+                            dropdownColor: AppTheme.surfaceDark,
+                            items: wallets.map((w) {
+                              final availBal = widget.storageService.getAvailableWalletBalance(w.id, now.month, now.year);
+                              final isZero = availBal <= 0;
+                              return DropdownMenuItem(
+                                value: w.id,
+                                child: Row(
+                                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    Flexible(
+                                      child: Text(
+                                        w.name,
+                                        style: TextStyle(
+                                          fontSize: 13,
+                                          color: isZero ? AppTheme.textMuted : AppTheme.textPrimary,
+                                        ),
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Text(
+                                      _currencyFormat.format(availBal),
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700,
+                                        color: isZero ? AppTheme.coralRose : AppTheme.emeraldGreen,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              );
+                            }).toList(),
+                            onChanged: (val) {
+                              if (val != null) setModalState(() => selectedWalletId = val);
+                            },
+                          ),
+                        ),
+                      ),
+                    ] else ...[
+                      // Pilih Kategori Monthly Budget
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(t('selectBudgetCategoryLabel'), style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: AppTheme.textSecondary)),
+                          if (selectedBudget != null)
+                            Text(
+                              '${t('available')}: ${_currencyFormat.format(budgetAvailableLimit)}',
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: budgetAvailableLimit > 0 ? AppTheme.cyanAccent : AppTheme.coralRose,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      if (activeBudgets.isEmpty)
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: AppTheme.surfaceLighter,
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(color: AppTheme.coralRose.withValues(alpha: 0.35)),
+                          ),
+                          child: Row(
+                            children: [
+                              const Icon(Icons.info_outline, size: 16, color: AppTheme.coralRose),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  t('noActiveBudgetForDeposit'),
+                                  style: const TextStyle(fontSize: 12, color: AppTheme.textSecondary),
+                                ),
+                              ),
+                            ],
+                          ),
+                        )
+                      else ...[
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 14),
+                          decoration: BoxDecoration(
+                            color: AppTheme.surfaceLighter,
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(color: AppTheme.borderDark),
+                          ),
+                          child: DropdownButtonHideUnderline(
+                            child: DropdownButton<String>(
+                              value: selectedBudget?.categoryId,
+                              isExpanded: true,
+                              dropdownColor: AppTheme.surfaceDark,
+                              items: activeBudgets.map((b) {
+                                final cat = expenseCatMap[b.categoryId]!;
+                                final bWallet = wallets.firstWhere(
+                                  (w) => w.id == b.walletId,
+                                  orElse: () => wallets.first,
+                                );
+                                return DropdownMenuItem(
+                                  value: b.categoryId,
+                                  child: Row(
+                                    children: [
+                                      Container(
+                                        width: 9,
+                                        height: 9,
+                                        decoration: BoxDecoration(color: Color(cat.colorValue), shape: BoxShape.circle),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Expanded(
+                                        child: Text(
+                                          '${cat.name} (${bWallet.name})',
+                                          style: const TextStyle(fontSize: 13, color: AppTheme.textPrimary),
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Text(
+                                        _currencyFormat.format(b.monthlyLimit),
+                                        style: const TextStyle(
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w700,
+                                          color: AppTheme.cyanAccent,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                );
+                              }).toList(),
+                              onChanged: (val) {
+                                if (val != null) setModalState(() => selectedBudgetCategoryId = val);
+                              },
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          t('budgetDepositHint').replaceAll('{wallet}', budgetWallet.name),
+                          style: const TextStyle(fontSize: 11, color: AppTheme.textMuted),
+                        ),
+                      ],
+                    ],
                     const SizedBox(height: 14),
 
                     // Nominal Input
@@ -403,17 +676,38 @@ class _SavingsScreenState extends State<SavingsScreen> {
                       height: 48,
                       child: ElevatedButton(
                         onPressed: () async {
-                          final amount = double.tryParse(amountCtrl.text.replaceAll('.', '')) ?? 0.0;
+                          final amount = ThousandsSeparatorInputFormatter.parse(amountCtrl.text);
                           if (amount <= 0) return;
 
-                          if (amount > activeWallet.balance) {
-                            ScaffoldMessenger.of(modalCtx).showSnackBar(
-                              SnackBar(
-                                content: Text(widget.localeService?.isIndonesian == true ? 'Saldo dompet sumber tidak mencukupi.' : 'Insufficient source wallet balance.'),
-                                backgroundColor: AppTheme.coralRose,
-                              ),
-                            );
-                            return;
+                          if (isBudgetSource) {
+                            if (selectedBudget == null) {
+                              ScaffoldMessenger.of(modalCtx).showSnackBar(
+                                SnackBar(
+                                  content: Text(t('noActiveBudgetForDeposit')),
+                                  backgroundColor: AppTheme.coralRose,
+                                ),
+                              );
+                              return;
+                            }
+                            if (amount > budgetAvailableLimit) {
+                              ScaffoldMessenger.of(modalCtx).showSnackBar(
+                                SnackBar(
+                                  content: Text(t('errInsufficientDepositBudget')),
+                                  backgroundColor: AppTheme.coralRose,
+                                ),
+                              );
+                              return;
+                            }
+                          } else {
+                            if (amount > activeWalletAvailable) {
+                              ScaffoldMessenger.of(modalCtx).showSnackBar(
+                                SnackBar(
+                                  content: Text(t('errInsufficientDepositMainBalance')),
+                                  backgroundColor: AppTheme.coralRose,
+                                ),
+                              );
+                              return;
+                            }
                           }
 
                           final navigator = Navigator.of(modalCtx);
@@ -421,9 +715,10 @@ class _SavingsScreenState extends State<SavingsScreen> {
 
                           await widget.storageService.depositToSavings(
                             pocketId: selectedPocketId,
-                            walletId: selectedWalletId,
+                            walletId: isBudgetSource ? budgetWallet.id : selectedWalletId,
                             amount: amount,
                             note: noteCtrl.text,
+                            budgetCategoryId: isBudgetSource ? selectedBudget?.categoryId : null,
                           );
 
                           if (mounted) {

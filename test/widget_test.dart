@@ -1422,4 +1422,153 @@ void main() {
     expect(find.text('In Budget: Rp •••'), findsOneWidget); // Budget hidden
     expect(find.textContaining('In Pocket'), findsNothing);
   });
+
+  testWidgets('Transfer modal excludes Monthly Budget balance from display and validation, and hides categories', (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final storage = await StorageService.init();
+    final locale = await LocaleService.init();
+    final ai = await AiService.init();
+    final now = DateTime.now();
+
+    // Bank BCA total = 1.000.000, Monthly Budget on BCA = 600.000 -> Available non-budget = 400.000
+    // Bank Mandiri total = 500.000, Monthly Budget on Mandiri = 200.000 -> Available non-budget = 300.000
+    await storage.saveWallets([
+      Wallet(id: 'w_bca', name: 'Bank BCA', type: 'bank', balance: 1000000, icon: 'account_balance', colorValue: 0xFF3B82F6),
+      Wallet(id: 'w_mandiri', name: 'Bank Mandiri', type: 'bank', balance: 500000, icon: 'account_balance', colorValue: 0xFF10B981),
+    ]);
+    await storage.setBudget('cat_food', 600000, now.month, now.year, 'w_bca');
+    await storage.setBudget('cat_transport', 200000, now.month, now.year, 'w_mandiri');
+
+    bool added = false;
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: AddTransactionModal(
+          storageService: storage,
+          aiService: ai,
+          localeService: locale,
+          initialType: 'transfer',
+          onTransactionAdded: () => added = true,
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    // 1. Source & Destination dropdowns display ONLY non-budget available balances (Rp 400.000 and Rp 300.000)
+    expect(find.text('Rp 400.000'), findsOneWidget);
+    expect(find.text('Rp 300.000'), findsOneWidget);
+    expect(find.text('Rp 1.000.000'), findsNothing);
+    expect(find.text('Rp 500.000'), findsNothing);
+
+    // 2. Category section is hidden in Transfer mode
+    expect(find.text('Category'), findsNothing);
+
+    // 3. Trying to transfer 500.000 (> 400.000 non-budget available, even though total BCA is 1.000.000) must be blocked
+    await tester.enterText(find.byType(TextField).first, '500000');
+    await tester.pumpAndSettle();
+
+    final saveBtn = find.widgetWithText(ElevatedButton, 'Save Transfer');
+    await tester.ensureVisible(saveBtn);
+    await tester.tap(saveBtn);
+    await tester.pumpAndSettle();
+
+    expect(added, isFalse);
+    expect(find.textContaining('Available non-budget balance insufficient for transfer'), findsOneWidget);
+    expect(find.textContaining('Rp 400.000'), findsWidgets);
+
+    // Close validation alert dialog
+    await tester.tap(find.text('OK'));
+    await tester.pumpAndSettle();
+
+    // 4. Transferring 350.000 (<= 400.000 non-budget available) succeeds
+    await tester.enterText(find.byType(TextField).first, '350000');
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(saveBtn);
+    await tester.tap(saveBtn);
+    await tester.pumpAndSettle();
+
+    expect(added, isTrue);
+    final walletsAfter = storage.getWallets();
+    expect(walletsAfter.firstWhere((w) => w.id == 'w_bca').balance, 650000);
+    expect(walletsAfter.firstWhere((w) => w.id == 'w_mandiri').balance, 850000);
+  });
+
+  testWidgets('SavingsScreen deposit supports Main Balance (non-budget) and Monthly Budget (deducts budget limit) privately', (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final storage = await StorageService.init();
+    final locale = await LocaleService.init();
+    final now = DateTime.now();
+
+    // Bank BCA total = 1.000.000, Budget cat_food on BCA = 600.000 -> Non-budget available = 400.000
+    await storage.saveWallets([
+      Wallet(id: 'w_bca', name: 'Bank BCA', type: 'bank', balance: 1000000, icon: 'account_balance', colorValue: 0xFF3B82F6),
+    ]);
+    await storage.setBudget('cat_food', 600000, now.month, now.year, 'w_bca');
+    await storage.saveSavingsPockets([
+      SavingsPocket(
+        id: 'sp_goal',
+        name: 'Dana Darurat',
+        targetAmount: 2000000,
+        currentAmount: 100000,
+        icon: 'savings',
+        colorValue: 0xFF10B981,
+        createdAt: now,
+      ),
+    ]);
+
+    await tester.pumpWidget(MaterialApp(
+      home: SavingsScreen(
+        storageService: storage,
+        localeService: locale,
+        onDataChanged: () {},
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    // Open Deposit modal from the pocket card
+    final depositBtn = find.text('Deposit').first;
+    await tester.ensureVisible(depositBtn);
+    await tester.tap(depositBtn);
+    await tester.pumpAndSettle();
+
+    // 1. Default funding source is Main Balance -> shows Available: Rp 400.000 (excludes 600k budget)
+    expect(find.text('Main Balance'), findsOneWidget);
+    expect(find.text('Monthly Budget'), findsOneWidget);
+    expect(find.text('Available: Rp 400.000'), findsOneWidget);
+
+    // 2. Switch funding source to Monthly Budget
+    await tester.tap(find.text('Monthly Budget'));
+    await tester.pumpAndSettle();
+
+    // Verify Monthly Budget category limit is shown (Rp 600.000)
+    expect(find.text('Available: Rp 600.000'), findsOneWidget);
+    expect(find.textContaining('Source wallet: Bank BCA'), findsOneWidget);
+
+    // 3. Deposit 250.000 from Monthly Budget (cat_food)
+    await tester.enterText(find.byType(TextField).first, '250000');
+    await tester.pumpAndSettle();
+
+    final submitBtn = find.widgetWithText(ElevatedButton, 'Deposit to Pocket');
+    await tester.ensureVisible(submitBtn);
+    await tester.tap(submitBtn);
+    await tester.pumpAndSettle();
+
+    // 4. Verify pocket increased by 250.000 -> 350.000
+    final pocketAfter = storage.getSavingsPockets().firstWhere((p) => p.id == 'sp_goal');
+    expect(pocketAfter.currentAmount, 350000);
+
+    // 5. Verify funding wallet BCA decreased by 250.000 -> 750.000
+    final walletAfter = storage.getWallets().firstWhere((w) => w.id == 'w_bca');
+    expect(walletAfter.balance, 750000);
+
+    // 6. Verify Monthly Budget cat_food decreased by 250.000 -> 350.000!
+    final budgetAfter = storage.getBudgets(now.month, now.year).firstWhere((b) => b.categoryId == 'cat_food');
+    expect(budgetAfter.monthlyLimit, 350000);
+
+    // 7. Verify Main Balance (non-budget) stayed 400.000 (750k - 350k)
+    expect(storage.getAvailableWalletBalance('w_bca', now.month, now.year), 400000);
+
+    // 8. Verify strict Pocket privacy: recorded in Pocket History, NOT in main Spending transactions
+    expect(storage.getSavingsRecords().length, 1);
+    expect(storage.getTransactions(), isEmpty);
+  });
 }

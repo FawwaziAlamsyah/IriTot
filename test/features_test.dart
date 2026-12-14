@@ -495,7 +495,7 @@ rec_3,2026-03-01 12:00:00,Krom,in,20000000,THR,20000000
     expect(budgets.firstWhere((b) => b.categoryId == 'cat_food').monthlyLimit, 2000000);
   });
 
-  test('depositToSavings creates spending transaction history and updates pocket and wallet balances', () async {
+  test('depositToSavings updates pocket and wallet balances privately without leaking into spending history, and deducts monthly budget when sourced from budget', () async {
     final storage = await StorageService.init();
     await storage.clearFinancialData();
 
@@ -509,6 +509,14 @@ rec_3,2026-03-01 12:00:00,Krom,in,20000000,THR,20000000
       colorValue: 0xFF10B981,
     ));
 
+    // Set a monthly budget of 1.500.000 for cat_food funded by w_bank_test
+    final now = DateTime.now();
+    await storage.setBudget('cat_food', 1500000, now.month, now.year, 'w_bank_test');
+
+    // Verify available non-budget balance for w_bank_test = 5.000.000 - 1.500.000 = 3.500.000
+    expect(storage.getAllocatedBudgetForWallet('w_bank_test', now.month, now.year), 1500000);
+    expect(storage.getAvailableWalletBalance('w_bank_test', now.month, now.year), 3500000);
+
     // Create a target pocket
     await storage.addSavingsPocket(SavingsPocket(
       id: 'pocket_emergency',
@@ -521,8 +529,7 @@ rec_3,2026-03-01 12:00:00,Krom,in,20000000,THR,20000000
       createdAt: DateTime.now(),
     ));
 
-    // Deposit 500.000 without custom note
-    final now = DateTime.now();
+    // 1. Deposit 500.000 from Main Balance (non-budget)
     await storage.depositToSavings(
       pocketId: 'pocket_emergency',
       walletId: 'w_bank_test',
@@ -539,38 +546,51 @@ rec_3,2026-03-01 12:00:00,Krom,in,20000000,THR,20000000
     final walletAfter = storage.getWallets().firstWhere((w) => w.id == 'w_bank_test');
     expect(walletAfter.balance, 4500000);
 
+    // Verify Monthly Budget unchanged
+    expect(storage.getBudgets(now.month, now.year).firstWhere((b) => b.categoryId == 'cat_food').monthlyLimit, 1500000);
+
     // Verify savings records has deposit entry
     final records = storage.getSavingsRecords();
     expect(records.any((r) => r.pocketId == 'pocket_emergency' && r.amount == 500000), isTrue);
 
-    // Verify transaction history in spending
-    final transactions = storage.getTransactions();
-    expect(transactions.length, 1);
-    final tx = transactions.first;
-    expect(tx.walletId, 'w_bank_test');
-    expect(tx.amount, 500000);
-    expect(tx.type, 'expense');
-    expect(tx.note, 'Deposit to "Dana Darurat" Pocket');
-    expect(tx.categoryId, 'cat_savings');
+    // Verify privacy: NO transaction leaked into main spending history (Home/Reports)
+    expect(storage.getTransactions(), isEmpty);
+    expect(storage.getDailyExpense(now), 0.0);
+    expect(storage.getMonthlyExpense(now.month, now.year), 0.0);
+    expect(storage.getPeriodTransactions('daily', now), isEmpty);
 
-    // Verify spending calculations in home screen
-    expect(storage.getDailyExpense(now), 500000);
-    expect(storage.getMonthlyExpense(now.month, now.year), 500000);
-    expect(storage.getPeriodTransactions('daily', now).length, 1);
-
-    // Deposit again with a custom note
+    // 2. Deposit 400.000 from Monthly Budget (cat_food)
     await storage.depositToSavings(
       pocketId: 'pocket_emergency',
       walletId: 'w_bank_test',
-      amount: 250000,
-      note: 'Bonus lembur',
+      amount: 400000,
+      note: 'Sisa makan',
       date: now,
+      budgetCategoryId: 'cat_food',
     );
 
-    final transactions2 = storage.getTransactions();
-    expect(transactions2.length, 2);
-    final tx2 = transactions2.firstWhere((t) => t.amount == 250000);
-    expect(tx2.note, 'Deposit to "Dana Darurat" Pocket (Bonus lembur)');
+    // Verify pocket increased by 400.000 -> 1.900.000
+    final pocketAfter2 = storage.getSavingsPockets().firstWhere((p) => p.id == 'pocket_emergency');
+    expect(pocketAfter2.currentAmount, 1900000);
+
+    // Verify wallet decreased by 400.000 -> 4.100.000
+    final walletAfter2 = storage.getWallets().firstWhere((w) => w.id == 'w_bank_test');
+    expect(walletAfter2.balance, 4100000);
+
+    // Verify Monthly Budget cat_food decreased by 400.000 -> 1.100.000
+    final budgetAfter = storage.getBudgets(now.month, now.year).firstWhere((b) => b.categoryId == 'cat_food');
+    expect(budgetAfter.monthlyLimit, 1100000);
+
+    // Verify available non-budget balance stayed 3.000.000 (4.100.000 - 1.100.000)
+    expect(storage.getAvailableWalletBalance('w_bank_test', now.month, now.year), 3000000);
+
+    // Verify still NO transaction leaked into main spending history
+    expect(storage.getTransactions(), isEmpty);
+
+    // Verify Pocket History recorded the deposit with budget note
+    final records2 = storage.getSavingsRecords();
+    expect(records2.length, 2);
+    expect(records2.any((r) => r.amount == 400000 && r.note.contains('Sisa makan')), isTrue);
   });
 
   test('updateWallet updates wallet attributes and balance correctly', () async {
